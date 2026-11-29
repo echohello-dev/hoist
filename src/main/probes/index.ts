@@ -8,7 +8,7 @@ import { PROVIDER_CATALOG } from '../providers/catalog.generated'
 
 export type { ProbeResult } from './types'
 export type { AnthropicProbeOptions } from './anthropic'
-export type { BedrockProbeOptions, AwsCredentials } from './aws'
+export type { BedrockProbeOptions, AwsCredentials, AwsCredentialSource, ResolvedAwsCredentials } from './aws'
 export type { VertexProbeOptions } from './gcp'
 export type { AzureProbeOptions } from './azure'
 export { probeAnthropic } from './anthropic'

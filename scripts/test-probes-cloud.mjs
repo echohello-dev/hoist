@@ -5,7 +5,8 @@
  */
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -18,7 +19,7 @@ for (const rel of ['dist/main/probes/aws.js', 'dist/main/probes/gcp.js', 'dist/m
 }
 
 const require = createRequire(import.meta.url)
-const { probeBedrock, signBedrockRequest, parseAwsError } = require(join(root, 'dist/main/probes/aws.js'))
+const { probeBedrock, signBedrockRequest, parseAwsError, parseAwsIni, resolveAwsCredentials, resolveAwsRegion } = require(join(root, 'dist/main/probes/aws.js'))
 const { probeVertex, vertexModelsUrl } = require(join(root, 'dist/main/probes/gcp.js'))
 const { probeAzure } = require(join(root, 'dist/main/probes/azure.js'))
 const { runProbe } = require(join(root, 'dist/main/probes/index.js'))
@@ -45,14 +46,51 @@ const lastRequest = () => requests[requests.length - 1]
 
 // Keep the AWS env chain empty unless a case sets it explicitly.
 const savedEnv = { ...process.env }
-for (const key of ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_REGION', 'AWS_DEFAULT_REGION']) {
+const AWS_ENV_KEYS = [
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+  'AWS_REGION',
+  'AWS_DEFAULT_REGION',
+  'AWS_PROFILE',
+  'AWS_SHARED_CREDENTIALS_FILE',
+  'AWS_CONFIG_FILE',
+]
+for (const key of AWS_ENV_KEYS) {
   delete process.env[key]
 }
 
 const fakeCreds = { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY' }
 
+// Fixture AWS files. Nothing here is a real credential.
+const awsFixtureDir = mkdtempSync(join(tmpdir(), 'hoist-aws-'))
+const awsCredentialsFile = join(awsFixtureDir, 'credentials')
+const awsConfigFile = join(awsFixtureDir, 'config')
+writeFileSync(
+  awsCredentialsFile,
+  [
+    '# hoist test fixture',
+    '[default]',
+    'aws_access_key_id = AKIDDEFAULT',
+    'aws_secret_access_key = default-secret',
+    '',
+    '[profile prod]',
+    'aws_access_key_id = AKIDPROD',
+    'aws_secret_access_key = prod-secret',
+    'aws_session_token = prod-session-token',
+    '',
+  ].join('\n'),
+)
+writeFileSync(
+  awsConfigFile,
+  ['[default]', 'region = ap-southeast-2', '', '[profile prod]', 'region = eu-west-1', ''].join('\n'),
+)
+const missingAwsFile = join(awsFixtureDir, 'no-such-credentials')
+
 // AWS: unconfigured credential chain.
 {
+  process.env.AWS_SHARED_CREDENTIALS_FILE = missingAwsFile
+  process.env.AWS_CONFIG_FILE = missingAwsFile
   const r = await probeBedrock({ endpoint })
   assert(r.valid === false && r.status === 'invalid', 'aws no credentials returns invalid')
   assert(r.detail.includes('AWS error:'), 'aws no credentials detail carries AWS error')
@@ -96,6 +134,72 @@ const fakeCreds = { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'wJalrXUtnFEMI/
   assert(c.headers.Authorization !== a.headers.Authorization, 'aws SigV4 signature changes with the secret')
   const parsed = parseAwsError('<Error><Code>ValidationException</Code><Message>bad</Message></Error>')
   assert(parsed.code === 'ValidationException' && parsed.message === 'bad', 'parseAwsError reads XML code and message')
+}
+
+// AWS: the ini parser reads sections, ignores comments and lower-cases keys.
+{
+  const sections = parseAwsIni(['; a comment', '[default]', 'aws_access_key_id = AKID1', 'region=us-west-2', '', '# comment', '[profile prod]', 'aws_session_token = tok'].join('\n'))
+  assert(sections.default?.aws_access_key_id === 'AKID1', 'parseAwsIni reads a section value')
+  assert(sections.default?.region === 'us-west-2', 'parseAwsIni handles a value without spaces around =')
+  assert(sections['profile prod']?.aws_session_token === 'tok', 'parseAwsIni keeps a bracketed profile section')
+  assert(Object.keys(sections).length === 2, 'parseAwsIni skips comments and blank lines')
+}
+
+// AWS: the shared credentials file supplies credentials when the env chain is empty.
+{
+  process.env.AWS_SHARED_CREDENTIALS_FILE = awsCredentialsFile
+  process.env.AWS_CONFIG_FILE = awsConfigFile
+  delete process.env.AWS_PROFILE
+  handler = (_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"modelSummaries":[]}') }
+  const r = await probeBedrock({ endpoint })
+  assert(r.valid === true && r.status === 'ok', 'aws shared credentials file returns ok')
+  assert(r.detail.includes('shared credentials file, profile "default"'), 'aws detail names the credential source and profile')
+  const auth = lastRequest().headers.authorization ?? ''
+  assert(auth.startsWith('AWS4-HMAC-SHA256 Credential=AKIDDEFAULT/'), 'aws signs with the shared credentials file access key')
+  assert(auth.includes('/ap-southeast-2/bedrock/aws4_request'), 'aws region falls back to the shared config file')
+  assert(lastRequest().headers['x-amz-security-token'] === undefined, 'aws default profile sends no session token')
+}
+
+// AWS: AWS_PROFILE selects the named profile, including its session token.
+{
+  process.env.AWS_PROFILE = 'prod'
+  handler = (_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"modelSummaries":[]}') }
+  const r = await probeBedrock({ endpoint })
+  assert(r.valid === true && r.status === 'ok', 'aws AWS_PROFILE returns ok')
+  assert(r.detail.includes('profile "prod"'), 'aws detail names the selected profile')
+  const auth = lastRequest().headers.authorization ?? ''
+  assert(auth.startsWith('AWS4-HMAC-SHA256 Credential=AKIDPROD/'), 'aws signs with the selected profile access key')
+  assert(auth.includes('/eu-west-1/bedrock/aws4_request'), 'aws region follows the selected profile in the config file')
+  assert(lastRequest().headers['x-amz-security-token'] === 'prod-session-token', 'aws sends the profile session token')
+  delete process.env.AWS_PROFILE
+}
+
+// AWS: environment credentials take priority over the shared credentials file.
+{
+  process.env.AWS_ACCESS_KEY_ID = 'AKIDENV'
+  process.env.AWS_SECRET_ACCESS_KEY = 'env-secret'
+  const resolved = resolveAwsCredentials()
+  assert(resolved?.credentials.accessKeyId === 'AKIDENV', 'aws env chain wins over the shared credentials file')
+  assert(resolved?.source === 'env', 'aws resolution reports the env source')
+  delete process.env.AWS_ACCESS_KEY_ID
+  delete process.env.AWS_SECRET_ACCESS_KEY
+}
+
+// AWS: region resolution order and the missing-file fallback.
+{
+  process.env.AWS_REGION = 'us-east-2'
+  assert(resolveAwsRegion() === 'us-east-2', 'aws AWS_REGION wins over the shared config file')
+  delete process.env.AWS_REGION
+  process.env.AWS_DEFAULT_REGION = 'us-west-1'
+  assert(resolveAwsRegion() === 'us-west-1', 'aws AWS_DEFAULT_REGION wins over the shared config file')
+  delete process.env.AWS_DEFAULT_REGION
+  assert(resolveAwsRegion() === 'ap-southeast-2', 'aws region falls back to the shared config file')
+  process.env.AWS_CONFIG_FILE = missingAwsFile
+  assert(resolveAwsRegion() === 'us-east-1', 'aws region falls back to us-east-1 with no config file')
+  process.env.AWS_CONFIG_FILE = awsConfigFile
+  process.env.AWS_SHARED_CREDENTIALS_FILE = missingAwsFile
+  assert(resolveAwsCredentials() === null, 'aws resolution returns null with no credentials anywhere')
+  process.env.AWS_SHARED_CREDENTIALS_FILE = awsCredentialsFile
 }
 
 // GCP: project and region are required before any HTTP call.
@@ -151,6 +255,7 @@ const fakeCreds = { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'wJalrXUtnFEMI/
 
 // runProbe dispatch: cloud kinds no longer fall through to No probe implemented.
 {
+  process.env.AWS_SHARED_CREDENTIALS_FILE = missingAwsFile
   const bedrock = await runProbe({ providerId: 'bedrock', apiKey: '' })
   assert(bedrock.detail.includes('AWS error:'), 'runProbe dispatches bedrock to the aws probe')
   const vertex = await runProbe({ providerId: 'vertex', apiKey: 'ya29.fake-token' })
@@ -163,6 +268,7 @@ const fakeCreds = { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'wJalrXUtnFEMI/
 
 Object.assign(process.env, savedEnv)
 server.close()
+rmSync(awsFixtureDir, { recursive: true, force: true })
 if (failed > 0) {
   console.error(`\n${failed} cloud probe case(s) failed`)
   process.exit(1)

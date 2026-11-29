@@ -1,4 +1,5 @@
 import { createHash, createHmac } from 'node:crypto'
+import { resolveAwsCredentials, resolveAwsRegion } from './aws-credentials'
 import type { ProviderEntry } from './providers'
 
 const ANTHROPIC_VERSION = '2023-06-01'
@@ -120,7 +121,6 @@ export async function probeOpenAI({ apiKey, baseUrl }: { apiKey: string; baseUrl
 }
 
 const AWS_SERVICE = 'bedrock'
-const AWS_DEFAULT_REGION = 'us-east-1'
 
 export interface AwsCredentials {
   accessKeyId: string
@@ -133,17 +133,6 @@ export interface BedrockProbeOptions {
   region?: string
   endpoint?: string
   now?: Date
-}
-
-function credentialsFromEnv(): AwsCredentials | null {
-  const accessKeyId = process.env.AWS_ACCESS_KEY_ID
-  const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY
-  if (!accessKeyId || !secretAccessKey) return null
-  return { accessKeyId, secretAccessKey, sessionToken: process.env.AWS_SESSION_TOKEN }
-}
-
-function regionFromEnv(): string {
-  return process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? AWS_DEFAULT_REGION
 }
 
 function sha256Hex(value: string): string {
@@ -195,17 +184,23 @@ export function parseAwsError(body: string): { code?: string; message?: string }
 
 export async function probeBedrock(opts: BedrockProbeOptions = {}): Promise<ProbeResult> {
   const checkedAt = new Date().toISOString()
-  const credentials = opts.credentials ?? credentialsFromEnv()
+  let credentials: AwsCredentials | null
+  let region: string
+  try {
+    credentials = await resolveAwsCredentials(opts.credentials)
+    region = credentials ? await resolveAwsRegion(opts.region) : ''
+  } catch (err) {
+    return { valid: false, status: 'error', detail: `AWS error: ${(err as Error).message}`, checkedAt }
+  }
   if (!credentials) {
     return {
       valid: false,
       status: 'invalid',
       detail:
-        'AWS error: NoCredentialProviders: no AWS credentials found. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or configure the standard AWS credential chain.',
+        'AWS error: NoCredentialProviders: no static AWS credentials found in the environment or selected shared credentials profile. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or configure ~/.aws/credentials (AWS_SHARED_CREDENTIALS_FILE) and AWS_PROFILE. SSO sessions and role profiles are not supported.',
       checkedAt,
     }
   }
-  const region = opts.region ?? regionFromEnv()
   const endpoint = opts.endpoint ?? `https://bedrock.${region}.amazonaws.com`
   const { url, headers } = signBedrockRequest({ endpoint, region, credentials, now: opts.now ?? new Date() })
   const controller = new AbortController()

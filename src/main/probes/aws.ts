@@ -1,9 +1,13 @@
 import { createHash, createHmac } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { ProbeResult } from './types'
 
 const TIMEOUT_MS = 5000
 const SERVICE = 'bedrock'
 const DEFAULT_REGION = 'us-east-1'
+const DEFAULT_PROFILE = 'default'
 
 export interface AwsCredentials {
   accessKeyId: string
@@ -12,14 +16,79 @@ export interface AwsCredentials {
 }
 
 export interface BedrockProbeOptions {
-  /** Explicit credentials. Falls back to the AWS env chain when omitted. */
+  /** Explicit credentials. Falls back to the AWS credential chain when omitted. */
   credentials?: AwsCredentials
-  /** Region override. Falls back to AWS_REGION / AWS_DEFAULT_REGION / us-east-1. */
+  /** Region override. Falls back to the AWS region chain when omitted. */
   region?: string
   /** Endpoint override (tests). Defaults to the Bedrock control plane for the region. */
   endpoint?: string
   /** Clock override (tests) so the SigV4 signature is deterministic. */
   now?: Date
+}
+
+/** Where the probe found the credentials it signed with. */
+export type AwsCredentialSource = 'explicit' | 'env' | 'shared-credentials-file'
+
+export interface ResolvedAwsCredentials {
+  credentials: AwsCredentials
+  source: AwsCredentialSource
+  /** Profile the credentials came from, for shared-credentials-file lookups. */
+  profile?: string
+}
+
+/**
+ * Parse an AWS ini file into sections of lower-cased keys.
+ * Comments (`#`, `;`), blank lines and sections without a preceding header are ignored.
+ */
+export function parseAwsIni(text: string): Record<string, Record<string, string>> {
+  const sections: Record<string, Record<string, string>> = {}
+  let current: Record<string, string> | null = null
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue
+    const header = line.match(/^\[(.+)\]$/)
+    if (header) {
+      current = {}
+      sections[header[1].trim()] = current
+      continue
+    }
+    if (!current) continue
+    const pair = line.match(/^([^=]+?)\s*=\s*(.*)$/)
+    if (!pair) continue
+    current[pair[1].trim().toLowerCase()] = pair[2].trim()
+  }
+  return sections
+}
+
+/** Profile names a section can use for the given profile, across both AWS file conventions. */
+function profileSectionNames(profile: string): string[] {
+  return profile === DEFAULT_PROFILE ? [DEFAULT_PROFILE, `profile ${DEFAULT_PROFILE}`] : [profile, `profile ${profile}`]
+}
+
+/** The selected profile, from AWS_PROFILE or the default profile. */
+export function awsProfile(): string {
+  const fromEnv = process.env.AWS_PROFILE?.trim()
+  return fromEnv || DEFAULT_PROFILE
+}
+
+/** Path of the shared credentials file, from AWS_SHARED_CREDENTIALS_FILE or ~/.aws/credentials. */
+export function awsSharedCredentialsPath(home: string = homedir()): string {
+  const override = process.env.AWS_SHARED_CREDENTIALS_FILE?.trim()
+  return override || join(home, '.aws', 'credentials')
+}
+
+/** Path of the shared config file, from AWS_CONFIG_FILE or ~/.aws/config. */
+export function awsConfigPath(home: string = homedir()): string {
+  const override = process.env.AWS_CONFIG_FILE?.trim()
+  return override || join(home, '.aws', 'config')
+}
+
+function readAwsIni(path: string): Record<string, Record<string, string>> | null {
+  try {
+    return parseAwsIni(readFileSync(path, 'utf8'))
+  } catch {
+    return null
+  }
 }
 
 function credentialsFromEnv(): AwsCredentials | null {
@@ -33,8 +102,62 @@ function credentialsFromEnv(): AwsCredentials | null {
   }
 }
 
-function regionFromEnv(): string {
-  return process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? DEFAULT_REGION
+/**
+ * Resolve Bedrock credentials the way the AWS toolchain does for static keys:
+ * the environment chain first, then the shared credentials file for the
+ * selected profile. SSO session credentials and assume-role profiles are out
+ * of scope and fall through to no credentials.
+ */
+export function resolveAwsCredentials(home: string = homedir()): ResolvedAwsCredentials | null {
+  const fromEnv = credentialsFromEnv()
+  if (fromEnv) return { credentials: fromEnv, source: 'env' }
+
+  const profile = awsProfile()
+  const sections = readAwsIni(awsSharedCredentialsPath(home))
+  if (!sections) return null
+  for (const name of profileSectionNames(profile)) {
+    const section = sections[name]
+    if (!section) continue
+    const accessKeyId = section.aws_access_key_id
+    const secretAccessKey = section.aws_secret_access_key
+    if (!accessKeyId || !secretAccessKey) continue
+    return {
+      credentials: {
+        accessKeyId,
+        secretAccessKey,
+        sessionToken: section.aws_session_token || undefined,
+      },
+      source: 'shared-credentials-file',
+      profile,
+    }
+  }
+  return null
+}
+
+/**
+ * Resolve the Bedrock region: AWS_REGION, then AWS_DEFAULT_REGION, then the
+ * shared config file for the selected profile, then us-east-1.
+ */
+export function resolveAwsRegion(home: string = homedir()): string {
+  const fromEnv = process.env.AWS_REGION?.trim() || process.env.AWS_DEFAULT_REGION?.trim()
+  if (fromEnv) return fromEnv
+
+  const profile = awsProfile()
+  const sections = readAwsIni(awsConfigPath(home))
+  if (sections) {
+    for (const name of profileSectionNames(profile)) {
+      const region = sections[name]?.region
+      if (region) return region
+    }
+  }
+  return DEFAULT_REGION
+}
+
+/** Human-readable description of where the credentials came from. */
+function describeSource(resolved: ResolvedAwsCredentials): string {
+  if (resolved.source === 'env') return 'AWS environment variables'
+  if (resolved.source === 'explicit') return 'supplied credentials'
+  return `shared credentials file, profile "${resolved.profile}"`
 }
 
 function sha256Hex(value: string): string {
@@ -97,9 +220,11 @@ export function parseAwsError(body: string): { code?: string; message?: string }
 
 export async function probeBedrock(opts: BedrockProbeOptions = {}): Promise<ProbeResult> {
   const checkedAt = new Date().toISOString()
-  const credentials = opts.credentials ?? credentialsFromEnv()
+  const resolved: ResolvedAwsCredentials | null = opts.credentials
+    ? { credentials: opts.credentials, source: 'explicit' }
+    : resolveAwsCredentials()
 
-  if (!credentials) {
+  if (!resolved) {
     return {
       valid: false,
       status: 'invalid',
@@ -109,7 +234,8 @@ export async function probeBedrock(opts: BedrockProbeOptions = {}): Promise<Prob
     }
   }
 
-  const region = opts.region ?? regionFromEnv()
+  const credentials = resolved.credentials
+  const region = opts.region ?? resolveAwsRegion()
   const endpoint = opts.endpoint ?? `https://bedrock.${region}.amazonaws.com`
   const { url, headers } = signBedrockRequest({
     endpoint,
@@ -123,7 +249,12 @@ export async function probeBedrock(opts: BedrockProbeOptions = {}): Promise<Prob
   try {
     const res = await fetch(url, { method: 'GET', headers, signal: controller.signal })
     if (res.ok) {
-      return { valid: true, status: 'ok', detail: 'Credentials validated against Bedrock ListFoundationModels.', checkedAt }
+      return {
+        valid: true,
+        status: 'ok',
+        detail: `Credentials validated against Bedrock ListFoundationModels (${describeSource(resolved)}).`,
+        checkedAt,
+      }
     }
     const body = await res.text().catch(() => '')
     const { code, message } = parseAwsError(body)

@@ -115,7 +115,7 @@ program
         process.exit(1)
       }
       const value = await getSecret(secretIdFor(provider.id))
-      const needsKey = provider.probeKind !== 'aws'
+      const needsKey = provider.probeKind !== 'aws' && provider.probeKind !== 'gcp'
       if (!value && needsKey) {
         console.log(`No key stored for ${provider.id}. Run \`hoist keys set ${provider.id}\` first.`)
         process.exit(1)

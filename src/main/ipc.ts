@@ -7,6 +7,7 @@ import { runProbe } from './probes'
 import { buildProbeContext, probeRequiresApiKey } from './probes/context'
 import { secretIdForProviderConfig } from '../shared/secrets'
 import { runHarnessUsage, runProviderUsage } from './usage'
+import { readClaudeCodeSession, readCodexSession } from './auth/sessions'
 import { libraryDiscover } from './library'
 import { discoverAll, installHarness, uninstallHarness } from './installer'
 import { changelogForRange, checkHarnessVersions } from './installer/versions'
@@ -362,6 +363,12 @@ export function registerIpcHandlers(): void {
     } catch (err) {
       return { ok: false as const, error: errMsg(err) }
     }
+  })
+
+  ipcMain.handle(CHANNELS.authSessionRead, (_event, id: unknown) => {
+    if (id === 'claude-code') return readClaudeCodeSession()
+    if (id === 'codex') return readCodexSession()
+    throw new Error('Unsupported session harness')
   })
 
   ipcMain.handle(CHANNELS.clipboardRead, () => {

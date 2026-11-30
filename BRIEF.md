@@ -76,7 +76,7 @@ Linux (`.AppImage`).
 - [ ] SSO login flow (one provider first, likely Okta).
 - [ ] Local OAuth proxy for SSO token exchange.
 - [ ] Bundled bw/op/sops/age binaries (ADR-0004) for the keychain/password-manager backends.
-- [ ] OAuth token expiry surface (Claude Code + Codex auth files).
+- [x] OAuth token expiry surface (Claude Code + Codex auth files).
 
 ## Out of Scope
 

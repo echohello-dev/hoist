@@ -40,6 +40,7 @@ import {
   type DoctorFinding,
 } from '../shared/doctor'
 import { isProviderConfigSecretId, providerIdFromSecretId, secretIdForProvider, secretIdForProviderConfig } from '../shared/secrets'
+import { sessionStatusFor, type AuthSession, type AuthSessionStatus, type SessionHarness } from '../shared/authSession'
 
 declare global {
   interface Window {
@@ -196,6 +197,94 @@ function UsagePanel({ request }: { request: UsageRequest }) {
           </button>
         </>
       )}
+    </div>
+  )
+}
+
+function sessionBadge(status: AuthSessionStatus): { cls: string; label: string } {
+  switch (status) {
+    case 'active': return { cls: 'badge-ok', label: 'signed in' }
+    case 'expiring': return { cls: 'badge-warn', label: 'expiring soon' }
+    case 'expired': return { cls: 'badge-bad', label: 'expired' }
+    case 'reauth_required': return { cls: 'badge-bad', label: 're-auth needed' }
+    case 'signed_out': return { cls: 'badge-bad-faded', label: 'signed out' }
+    default: return { cls: '', label: 'expiry unknown' }
+  }
+}
+
+function formatCountdown(iso: string, now: number): string {
+  const target = Date.parse(iso)
+  const delta = target - now
+  const min = Math.round(Math.abs(delta) / 60000)
+  const span =
+    min < 60 ? `${min} min`
+    : min < 60 * 48 ? `${Math.floor(min / 60)} h ${min % 60} min`
+    : `${Math.round(min / (60 * 24))} days`
+  return delta >= 0 ? `in ${span}` : `${span} ago`
+}
+
+function SessionPanel({ harnessId }: { harnessId: SessionHarness }) {
+  const [session, setSession] = useState<AuthSession | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [now, setNow] = useState(Date.now)
+  const [revision, setRevision] = useState(0)
+
+  useEffect(() => {
+    let current = true
+    setLoading(true)
+    window.hoist.auth.session(harnessId)
+      .then((result) => {
+        if (current) {
+          setSession(result)
+          setNow(Date.now())
+        }
+      })
+      .catch(() => { if (current) setSession(null) })
+      .finally(() => { if (current) setLoading(false) })
+    return () => { current = false }
+  }, [harnessId, revision])
+
+  useEffect(() => {
+    if (!session?.expiresAt && !session?.refreshTokenExpiresAt) return
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [session])
+
+  const status = session?.signedIn
+    ? sessionStatusFor(
+        session.expiresAt ? Date.parse(session.expiresAt) : undefined,
+        session.refreshTokenExpiresAt ? Date.parse(session.refreshTokenExpiresAt) : undefined,
+        now,
+      )
+    : session?.status
+  const badge = status && sessionBadge(status)
+
+  return (
+    <div className="hoist-rail-section">
+      <div className="hoist-rail-section-label">Sign-in</div>
+      {session && badge ? (
+        <>
+          <Field label="OAuth session" value={<span className={`badge ${badge.cls}`}>{badge.label}</span>} />
+          {session.account && <Field label="Account" value={<span className="mono">{session.account}</span>} />}
+          {session.plan && <Field label="Plan" value={session.plan} />}
+          {session.expiresAt && <Field label="Token expires" value={formatCountdown(session.expiresAt, now)} />}
+          {session.refreshTokenExpiresAt && (
+            <Field label="Refresh expires" value={formatCountdown(session.refreshTokenExpiresAt, now)} />
+          )}
+          {status === 'reauth_required' && <div className="hoist-usage-note">Sign in again with Claude Code.</div>}
+        </>
+      ) : (
+        <div className="hoist-usage-note">{loading ? 'Checking…' : 'Session details unavailable.'}</div>
+      )}
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm"
+        style={{ width: '100%', justifyContent: 'flex-start' }}
+        disabled={loading}
+        onClick={() => setRevision((value) => value + 1)}
+      >
+        <RotateCw size={14} /> Re-check session
+      </button>
     </div>
   )
 }
@@ -3221,6 +3310,9 @@ function DetailRail({
                 <Field label="Active model" value={<span className="mono">{selectedHarness.config.activeModel}</span>} />
               )}
             </div>
+            {(selectedHarness.catalogId === 'claude-code' || selectedHarness.catalogId === 'codex') && (
+              <SessionPanel key={selectedHarness.catalogId} harnessId={selectedHarness.catalogId} />
+            )}
             <div className="hoist-rail-section">
               <div className="hoist-rail-section-label">Actions</div>
               <button

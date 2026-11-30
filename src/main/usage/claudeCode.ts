@@ -1,90 +1,22 @@
-import { execFile } from 'child_process'
-import { readFile, writeFile } from 'fs/promises'
-import { homedir, userInfo } from 'os'
-import { join } from 'path'
-import { promisify } from 'util'
 import { errorResult, normalizePercent, unavailable, type UsageResult, type UsageWindow } from './types'
-
-const execFileAsync = promisify(execFile)
+import {
+  resolveClaudeCredentials,
+  writeClaudeCredentials,
+  type ClaudeCredentialSource,
+  type ClaudeOauth,
+} from '../auth/claudeCredentials'
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
 const TOKEN_URL = 'https://console.anthropic.com/v1/oauth/token'
 const OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
 const OAUTH_BETA = 'oauth-2025-04-20'
-const KEYCHAIN_SERVICE = 'Claude Code-credentials'
 const TIMEOUT_MS = 5000
-
-interface ClaudeOauth {
-  accessToken?: string
-  refreshToken?: string
-  expiresAt?: number
-  refreshTokenExpiresAt?: number
-  subscriptionType?: string
-  scopes?: string[]
-}
-
-type CredentialSource =
-  | { kind: 'env'; oauth: ClaudeOauth }
-  | { kind: 'keychain'; oauth: ClaudeOauth; raw: Record<string, unknown>; account: string }
-  | { kind: 'file'; oauth: ClaudeOauth; raw: Record<string, unknown>; path: string }
-
-function credentialsPath(): string {
-  return join(homedir(), '.claude', '.credentials.json')
-}
-
-async function readKeychainCredentials(): Promise<CredentialSource | null> {
-  if (process.platform !== 'darwin') return null
-  try {
-    const { stdout } = await execFileAsync('security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-w'])
-    const raw = JSON.parse(stdout.trim()) as Record<string, unknown>
-    const oauth = raw.claudeAiOauth as ClaudeOauth | undefined
-    if (!oauth?.accessToken) return null
-    let account = userInfo().username
-    try {
-      const meta = await execFileAsync('security', ['find-generic-password', '-s', KEYCHAIN_SERVICE])
-      const m = /"acct"<blob>="([^"]+)"/.exec(meta.stderr)
-      if (m) account = m[1]
-    } catch { /* fall back to username */ }
-    return { kind: 'keychain', oauth, raw, account }
-  } catch {
-    return null
-  }
-}
-
-async function readFileCredentials(): Promise<CredentialSource | null> {
-  try {
-    const path = credentialsPath()
-    const raw = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>
-    const oauth = raw.claudeAiOauth as ClaudeOauth | undefined
-    if (!oauth?.accessToken) return null
-    return { kind: 'file', oauth, raw, path }
-  } catch {
-    return null
-  }
-}
-
-async function resolveCredentials(): Promise<CredentialSource | null> {
-  const envToken = process.env.CLAUDE_CODE_OAUTH_TOKEN
-  if (envToken) return { kind: 'env', oauth: { accessToken: envToken } }
-  return (await readKeychainCredentials()) ?? (await readFileCredentials())
-}
-
-async function writeBack(source: CredentialSource, oauth: ClaudeOauth): Promise<void> {
-  const raw = { ...source.kind === 'env' ? {} : source.raw, claudeAiOauth: { ...(source.kind === 'env' ? {} : source.raw.claudeAiOauth as object), ...oauth } }
-  if (source.kind === 'keychain') {
-    await execFileAsync('security', [
-      'add-generic-password', '-U', '-s', KEYCHAIN_SERVICE, '-a', source.account, '-w', JSON.stringify(raw),
-    ])
-  } else if (source.kind === 'file') {
-    await writeFile(source.path, JSON.stringify(raw), { mode: 0o600 })
-  }
-}
 
 type RefreshOutcome =
   | { status: 'ok'; oauth: ClaudeOauth }
   | { status: 'rate_limited' | 'failed' }
 
-async function refreshTokens(source: CredentialSource): Promise<RefreshOutcome> {
+async function refreshTokens(source: ClaudeCredentialSource): Promise<RefreshOutcome> {
   if (source.kind === 'env' || !source.oauth.refreshToken) return { status: 'failed' }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
@@ -108,7 +40,7 @@ async function refreshTokens(source: CredentialSource): Promise<RefreshOutcome> 
       refreshToken: data.refresh_token,
       expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
     }
-    await writeBack(source, next)
+    await writeClaudeCredentials(source, next)
     return { status: 'ok', oauth: next }
   } catch {
     return { status: 'failed' }
@@ -165,7 +97,7 @@ function parseWindows(data: Record<string, unknown>): UsageWindow[] {
 export async function usageClaudeCode(): Promise<UsageResult> {
   const checkedAt = new Date().toISOString()
 
-  const source = await resolveCredentials()
+  const source = await resolveClaudeCredentials()
   if (!source) {
     return unavailable('No Claude Code credentials found (Keychain or ~/.claude/.credentials.json).', checkedAt)
   }

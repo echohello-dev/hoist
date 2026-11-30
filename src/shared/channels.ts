@@ -9,6 +9,7 @@ export const CHANNELS = {
   providerList: 'provider:list',
   probeRun: 'probe:run',
   usageRun: 'usage:run',
+  authSessionRead: 'auth:sessionRead',
   gatewayList: 'gateway:list',
   gatewayApply: 'gateway:apply',
   harnessConfigShow: 'harness:configShow',

@@ -33,6 +33,9 @@ const api: HoistAPI = {
   usage: {
     run: (req) => ipcRenderer.invoke(CHANNELS.usageRun, req),
   },
+  auth: {
+    session: (id) => ipcRenderer.invoke(CHANNELS.authSessionRead, id),
+  },
   clipboard: {
     read: () => ipcRenderer.invoke(CHANNELS.clipboardRead),
   },

@@ -1,4 +1,5 @@
 import type { ToolInstallSpec } from '../shared/types'
+import type { AuthSession, SessionHarness } from '../shared/authSession'
 
 export interface HoistAPI {
   platform: NodeJS.Platform
@@ -30,6 +31,9 @@ export interface HoistAPI {
   }
   usage: {
     run: (req: UsageRequest) => Promise<UsageResponse>
+  }
+  auth: {
+    session: (harnessId: SessionHarness) => Promise<AuthSession>
   }
   clipboard: {
     /** Read the current clipboard text. Renderer is the only caller;

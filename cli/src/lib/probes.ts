@@ -1,5 +1,6 @@
 import { createHash, createHmac } from 'node:crypto'
 import { resolveAwsCredentials, resolveAwsRegion } from './aws-credentials'
+import { resolveGcpAccessToken } from './gcp-credentials'
 import type { ProviderEntry } from './providers'
 
 const ANTHROPIC_VERSION = '2023-06-01'
@@ -17,6 +18,8 @@ export interface ProbeOptions {
   region?: string
   /** Endpoint override (tests). */
   endpoint?: string
+  /** ADC token endpoint override (tests). */
+  tokenEndpoint?: string
 }
 
 /** Providers that share the OpenAI-compatible /models probe (mirrors app). */
@@ -52,7 +55,7 @@ export async function probeProvider(
     return probeBedrock({ region: opts.region, endpoint: opts.endpoint })
   }
   if (provider.probeKind === 'gcp') {
-    return probeVertex({ apiKey, project: opts.project, region: opts.region, endpoint: opts.endpoint })
+    return probeVertex({ apiKey, project: opts.project, region: opts.region, endpoint: opts.endpoint, tokenEndpoint: opts.tokenEndpoint })
   }
   if (provider.probeKind === 'azure') {
     return probeAzure({ apiKey, baseUrl: baseUrl ?? provider.defaultBaseUrl })
@@ -236,6 +239,8 @@ export interface VertexProbeOptions {
   project?: string
   region?: string
   endpoint?: string
+  /** ADC token endpoint override (tests). */
+  tokenEndpoint?: string
 }
 
 export function vertexModelsUrl(project: string, region: string, endpoint?: string): string {
@@ -267,21 +272,14 @@ export async function probeVertex(opts: VertexProbeOptions): Promise<ProbeResult
       checkedAt,
     }
   }
-  if (!opts.apiKey) {
-    return {
-      valid: false,
-      status: 'invalid',
-      detail: 'No access token supplied. Run `gcloud auth application-default login` and try again.',
-      checkedAt,
-    }
-  }
   const url = vertexModelsUrl(opts.project, opts.region, opts.endpoint)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
   try {
+    const accessToken = opts.apiKey || await resolveGcpAccessToken({ signal: controller.signal, tokenEndpoint: opts.tokenEndpoint })
     const res = await fetch(url, {
       method: 'GET',
-      headers: { Authorization: `Bearer ${opts.apiKey}` },
+      headers: { Authorization: `Bearer ${accessToken}` },
       signal: controller.signal,
     })
     if (res.ok) {

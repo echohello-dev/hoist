@@ -27,6 +27,7 @@ import {
 } from './lib/providers'
 import { probeProvider } from './lib/probes'
 import { applyWiring, type WireResult } from './lib/wiring'
+import { readClaudeCodeSession, readCodexSession } from '../../src/main/auth/sessions'
 
 const VERSION = '0.0.0-dev'
 
@@ -271,6 +272,27 @@ gateway
   )
 
 const harness = program.command('harness').description('Inspect agent harness configuration.')
+
+harness
+  .command('sessions')
+  .description('Show local Claude Code and Codex OAuth session expiry.')
+  .option('--json', 'Print session metadata as JSON')
+  .action(async (opts: { json?: boolean }) => {
+    const sessions = await Promise.all([readClaudeCodeSession(), readCodexSession()])
+    if (opts.json) {
+      console.log(JSON.stringify(sessions, null, 2))
+      return
+    }
+    for (const session of sessions) {
+      const state = session.signedIn ? 'signed in' : 'signed out'
+      console.log(`${session.harnessId}  ${state}`)
+      if (!session.signedIn) continue
+      console.log(`  Session status    ${session.status.replace(/_/g, ' ')}`)
+      if (session.account) console.log(`  Account           ${session.account}`)
+      console.log(`  Token expiry      ${session.expiresAt ?? 'unknown'}`)
+      if (session.refreshTokenExpiresAt) console.log(`  Refresh expiry    ${session.refreshTokenExpiresAt}`)
+    }
+  })
 
 harness
   .command('list')

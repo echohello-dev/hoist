@@ -31,7 +31,10 @@ export function buildProbeContext(input: ProbeContextInput): ProbeContext {
   }
 }
 
-/** The aws probe reads the AWS env chain, so it needs no vault API key. */
+/**
+ * The aws probe reads the AWS credential chain and the gcp probe reads Google
+ * application default credentials, so neither needs a vault API key.
+ */
 export function probeRequiresApiKey(probeKind: ProbeKind | string | undefined): boolean {
-  return probeKind !== 'aws'
+  return probeKind !== 'aws' && probeKind !== 'gcp'
 }

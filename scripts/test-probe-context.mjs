@@ -54,7 +54,7 @@ function assert(cond, msg) {
   assert(ctx.project === undefined && ctx.region === undefined, 'non-cloud provider has no project or region')
 }
 assert(probeRequiresApiKey('aws') === false, 'aws probe does not require a vault api key')
-assert(probeRequiresApiKey('gcp') === true, 'gcp probe requires a token')
+assert(probeRequiresApiKey('gcp') === false, 'gcp probe does not require a vault api key because it can read ADC')
 assert(probeRequiresApiKey('azure') === true, 'azure probe requires a key')
 assert(probeRequiresApiKey('anthropicModels') === true, 'anthropic probe requires a key')
 assert(probeRequiresApiKey(undefined) === true, 'unknown probe kind requires a key by default')

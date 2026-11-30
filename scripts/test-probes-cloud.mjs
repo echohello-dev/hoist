@@ -5,6 +5,7 @@
  */
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'
+import { verify, generateKeyPairSync } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -20,7 +21,7 @@ for (const rel of ['dist/main/probes/aws.js', 'dist/main/probes/gcp.js', 'dist/m
 
 const require = createRequire(import.meta.url)
 const { probeBedrock, signBedrockRequest, parseAwsError, parseAwsIni, resolveAwsCredentials, resolveAwsRegion } = require(join(root, 'dist/main/probes/aws.js'))
-const { probeVertex, vertexModelsUrl } = require(join(root, 'dist/main/probes/gcp.js'))
+const { probeVertex, vertexModelsUrl, resolveGoogleAdc, googleApplicationCredentialsPath, googleAdcCandidatePaths, serviceAccountAssertion } = require(join(root, 'dist/main/probes/gcp.js'))
 const { probeAzure } = require(join(root, 'dist/main/probes/azure.js'))
 const { runProbe } = require(join(root, 'dist/main/probes/index.js'))
 
@@ -37,12 +38,23 @@ function assert(cond, msg) {
 let handler = (_req, res) => { res.writeHead(200); res.end('{}') }
 const requests = []
 const server = createServer((req, res) => {
+  if (req.method === 'POST') {
+    // Token exchanges post a form body, so record it for assertions.
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      requests.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') })
+      handler(req, res)
+    })
+    return
+  }
   requests.push({ method: req.method, url: req.url, headers: req.headers })
   handler(req, res)
 })
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
 const endpoint = `http://127.0.0.1:${server.address().port}`
 const lastRequest = () => requests[requests.length - 1]
+const requestsTo = (path) => requests.filter((q) => q.url === path)
 
 // Keep the AWS env chain empty unless a case sets it explicitly.
 const savedEnv = { ...process.env }
@@ -86,6 +98,15 @@ writeFileSync(
   ['[default]', 'region = ap-southeast-2', '', '[profile prod]', 'region = eu-west-1', ''].join('\n'),
 )
 const missingAwsFile = join(awsFixtureDir, 'no-such-credentials')
+
+// Keep the Google application default credentials out of the way.
+const googleEnvKeys = ['GOOGLE_APPLICATION_CREDENTIALS', 'CLOUDSDK_CONFIG']
+for (const key of googleEnvKeys) {
+  delete process.env[key]
+}
+const googleFixtureDir = mkdtempSync(join(tmpdir(), 'hoist-gcp-'))
+const missingGoogleFile = join(googleFixtureDir, 'no-such-credentials.json')
+process.env.GOOGLE_APPLICATION_CREDENTIALS = missingGoogleFile
 
 // AWS: unconfigured credential chain.
 {
@@ -210,7 +231,7 @@ const missingAwsFile = join(awsFixtureDir, 'no-such-credentials')
   assert(r.detail.includes('project and region'), 'gcp missing config detail names project and region')
   assert(requests.length === before, 'gcp missing config makes no HTTP request')
   const noToken = await probeVertex({ apiKey: '', project: 'my-project', region: 'us-central1', endpoint })
-  assert(noToken.valid === false && noToken.status === 'invalid', 'gcp missing token returns invalid')
+  assert(noToken.valid === false && noToken.status === 'error', 'gcp missing token and missing ADC returns error')
 }
 
 // GCP: mocked 200 validates, mocked 403 surfaces the Google error.
@@ -233,6 +254,190 @@ const missingAwsFile = join(awsFixtureDir, 'no-such-credentials')
     vertexModelsUrl('p', 'global') === 'https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models',
     'gcp global region uses the global aiplatform host',
   )
+}
+
+// GCP: the application default credentials path honours the env override and the gcloud config directory.
+{
+  delete process.env.GOOGLE_APPLICATION_CREDENTIALS
+  delete process.env.CLOUDSDK_CONFIG
+  assert(
+    googleApplicationCredentialsPath('/home/hoist') === join('/home/hoist', '.config', 'gcloud', 'application_default_credentials.json'),
+    'gcp ADC path defaults to the gcloud config directory',
+  )
+  process.env.CLOUDSDK_CONFIG = join(googleFixtureDir, 'gcloud')
+  assert(
+    googleApplicationCredentialsPath('/home/hoist') === join(googleFixtureDir, 'gcloud', 'application_default_credentials.json'),
+    'gcp ADC path honours CLOUDSDK_CONFIG',
+  )
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = join(googleFixtureDir, 'explicit.json')
+  assert(
+    googleApplicationCredentialsPath('/home/hoist') === join(googleFixtureDir, 'explicit.json'),
+    'gcp ADC path honours GOOGLE_APPLICATION_CREDENTIALS',
+  )
+  const candidates = googleAdcCandidatePaths('/home/hoist')
+  assert(candidates.includes(join(googleFixtureDir, 'explicit.json')), 'gcp candidate paths include the env override')
+  assert(candidates.includes(join(googleFixtureDir, 'gcloud', 'application_default_credentials.json')), 'gcp candidate paths include the gcloud default')
+}
+
+// GCP: the ADC reader separates a missing file from an unusable one.
+{
+  const missing = resolveGoogleAdc(missingGoogleFile)
+  assert(missing.status === 'missing', 'gcp ADC reader reports a missing file')
+
+  const badJsonFile = join(googleFixtureDir, 'bad-json.json')
+  writeFileSync(badJsonFile, 'not json at all')
+  const badJson = resolveGoogleAdc(badJsonFile)
+  assert(badJson.status === 'invalid' && badJson.reason.includes('not valid JSON'), 'gcp ADC reader reports invalid JSON')
+
+  const externalFile = join(googleFixtureDir, 'external.json')
+  writeFileSync(externalFile, JSON.stringify({ type: 'external_account', audience: '//iam.googleapis.com/x' }))
+  const external = resolveGoogleAdc(externalFile)
+  assert(external.status === 'invalid' && external.reason.includes('external_account'), 'gcp ADC reader rejects an unsupported credential type')
+
+  const incompleteFile = join(googleFixtureDir, 'incomplete.json')
+  writeFileSync(incompleteFile, JSON.stringify({ type: 'authorized_user', client_id: 'only-the-id' }))
+  const incomplete = resolveGoogleAdc(incompleteFile)
+  assert(incomplete.status === 'invalid' && incomplete.reason.includes('client_secret'), 'gcp ADC reader names the missing authorized_user fields')
+}
+
+// GCP: an authorized_user credential is exchanged for an access token.
+{
+  const authorizedUserFile = join(googleFixtureDir, 'authorized_user.json')
+  writeFileSync(
+    authorizedUserFile,
+    JSON.stringify({
+      type: 'authorized_user',
+      client_id: 'client-id.apps.googleusercontent.com',
+      client_secret: 'client-secret',
+      refresh_token: 'refresh-token',
+    }),
+  )
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = authorizedUserFile
+  const resolution = resolveGoogleAdc()
+  assert(resolution.status === 'ok' && resolution.credential.type === 'authorized_user', 'gcp ADC reader returns an authorized_user credential')
+  assert(resolution.credential.clientId === 'client-id.apps.googleusercontent.com', 'gcp ADC reader maps client_id')
+  assert(resolution.credential.refreshToken === 'refresh-token', 'gcp ADC reader maps refresh_token')
+
+  handler = (req, res) => {
+    if (req.url === '/token') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ access_token: 'ya29.adc-token', expires_in: 3599 }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"models":[]}')
+  }
+  const r = await probeVertex({ apiKey: '', project: 'my-project', region: 'us-central1', endpoint, tokenEndpoint: `${endpoint}/token` })
+  assert(r.valid === true && r.status === 'ok', 'gcp authorized_user ADC validates against the fixture endpoint')
+  assert(r.detail.includes('application default credentials'), 'gcp detail names the ADC source')
+
+  const tokenRequest = requestsTo('/token').pop()
+  const tokenBody = new URLSearchParams(tokenRequest.body)
+  assert(tokenBody.get('grant_type') === 'refresh_token', 'gcp authorized_user exchange uses the refresh_token grant')
+  assert(tokenBody.get('client_id') === 'client-id.apps.googleusercontent.com', 'gcp authorized_user exchange sends the client id')
+  assert(tokenBody.get('refresh_token') === 'refresh-token', 'gcp authorized_user exchange sends the refresh token')
+  const modelsRequest = requests.filter((q) => q.url.includes('/publishers/google/models')).pop()
+  assert(modelsRequest.headers.authorization === 'Bearer ya29.adc-token', 'gcp probe sends the ADC access token as the Bearer token')
+}
+
+// GCP: a failing token exchange is a clear error and echoes no credential material.
+{
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = join(googleFixtureDir, 'authorized_user.json')
+  handler = (req, res) => {
+    if (req.url === '/token') {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'Bad Request' }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"models":[]}')
+  }
+  const r = await probeVertex({ apiKey: '', project: 'my-project', region: 'us-central1', endpoint, tokenEndpoint: `${endpoint}/token` })
+  assert(r.valid === false && r.status === 'error', 'gcp token exchange failure returns error')
+  assert(r.detail.includes('invalid_grant'), 'gcp token exchange failure names the OAuth error')
+  assert(!r.detail.includes('refresh-token'), 'gcp token exchange failure echoes no credential material')
+  assert(!r.detail.includes('client-secret'), 'gcp token exchange failure echoes no client secret')
+}
+
+// GCP: a service_account credential signs a JWT assertion and exchanges it for an access token.
+{
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+  const serviceAccountFile = join(googleFixtureDir, 'service_account.json')
+  writeFileSync(
+    serviceAccountFile,
+    JSON.stringify({
+      type: 'service_account',
+      client_email: 'hoist@my-project.iam.gserviceaccount.com',
+      private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      token_uri: 'https://oauth2.googleapis.com/token',
+    }),
+  )
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = serviceAccountFile
+  const resolution = resolveGoogleAdc()
+  assert(resolution.status === 'ok' && resolution.credential.type === 'service_account', 'gcp ADC reader returns a service_account credential')
+
+  const now = new Date('2026-05-06T07:08:09Z')
+  const assertion = serviceAccountAssertion(resolution.credential, 'https://oauth2.googleapis.com/token', now)
+  const [headerPart, claimsPart, signaturePart] = assertion.split('.')
+  const header = JSON.parse(Buffer.from(headerPart, 'base64url').toString('utf8'))
+  const claims = JSON.parse(Buffer.from(claimsPart, 'base64url').toString('utf8'))
+  assert(header.alg === 'RS256' && header.typ === 'JWT', 'gcp service account assertion carries an RS256 JWT header')
+  assert(claims.iss === 'hoist@my-project.iam.gserviceaccount.com', 'gcp service account assertion names the service account')
+  assert(claims.aud === 'https://oauth2.googleapis.com/token', 'gcp service account assertion targets the token endpoint')
+  assert(claims.scope === 'https://www.googleapis.com/auth/cloud-platform', 'gcp service account assertion asks for the cloud-platform scope')
+  assert(claims.exp === claims.iat + 3600, 'gcp service account assertion expires one hour after issue')
+  assert(
+    verify('RSA-SHA256', Buffer.from(`${headerPart}.${claimsPart}`), publicKey, Buffer.from(signaturePart, 'base64url')),
+    'gcp service account assertion carries a valid RSA signature',
+  )
+
+  const before = requestsTo('/token').length
+  handler = (req, res) => {
+    if (req.url === '/token') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ access_token: 'ya29.adc-token', expires_in: 3599 }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"models":[]}')
+  }
+  const r = await probeVertex({ apiKey: '', project: 'my-project', region: 'us-central1', endpoint, tokenEndpoint: `${endpoint}/token`, now })
+  assert(r.valid === true && r.status === 'ok', 'gcp service_account ADC validates against the fixture endpoint')
+  const tokenRequest = requestsTo('/token').pop()
+  const tokenBody = new URLSearchParams(tokenRequest.body)
+  assert(tokenBody.get('grant_type') === 'urn:ietf:params:oauth:grant-type:jwt-bearer', 'gcp service account exchange uses the jwt-bearer grant')
+  assert((tokenBody.get('assertion') ?? '').split('.').length === 3, 'gcp service account exchange sends a JWT assertion')
+  assert(requestsTo('/token').length === before + 1, 'gcp service account exchange makes one token request')
+}
+
+// GCP: an explicitly supplied token wins over the ADC file.
+{
+  const before = requests.length
+  const r = await probeVertex({ apiKey: 'ya29.explicit-token', project: 'my-project', region: 'us-central1', endpoint, tokenEndpoint: `${endpoint}/token` })
+  assert(r.valid === true && r.status === 'ok', 'gcp explicit token validates')
+  assert(r.detail.includes('supplied access token'), 'gcp detail names the supplied token source')
+  assert(requests.length === before + 1, 'gcp explicit token makes no token request')
+  assert(lastRequest().headers.authorization === 'Bearer ya29.explicit-token', 'gcp explicit token is sent as the Bearer token')
+}
+
+// GCP: a missing ADC file is a clear error that names the paths it looked for.
+{
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = missingGoogleFile
+  const r = await probeVertex({ apiKey: '', project: 'my-project', region: 'us-central1', endpoint })
+  assert(r.valid === false && r.status === 'error', 'gcp missing ADC returns error')
+  assert(r.detail.includes(missingGoogleFile), 'gcp missing ADC detail names the path it looked for')
+  assert(r.detail.includes('gcloud auth application-default login'), 'gcp missing ADC detail says how to fix it')
+}
+
+// GCP: an unusable ADC file is a clear error, not an invalid credential.
+{
+  const brokenFile = join(googleFixtureDir, 'broken.json')
+  writeFileSync(brokenFile, JSON.stringify({ type: 'authorized_user', client_id: 'only-the-id' }))
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = brokenFile
+  const r = await probeVertex({ apiKey: '', project: 'my-project', region: 'us-central1', endpoint })
+  assert(r.valid === false && r.status === 'error', 'gcp unusable ADC returns error')
+  assert(r.detail.includes(brokenFile), 'gcp unusable ADC detail names the file')
+  assert(r.detail.includes('client_secret'), 'gcp unusable ADC detail says what is wrong with it')
 }
 
 // Azure: endpoint required, mocked 200 validates with the api-key header.
@@ -269,6 +474,7 @@ const missingAwsFile = join(awsFixtureDir, 'no-such-credentials')
 Object.assign(process.env, savedEnv)
 server.close()
 rmSync(awsFixtureDir, { recursive: true, force: true })
+rmSync(googleFixtureDir, { recursive: true, force: true })
 if (failed > 0) {
   console.error(`\n${failed} cloud probe case(s) failed`)
   process.exit(1)

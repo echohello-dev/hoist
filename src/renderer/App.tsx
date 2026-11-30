@@ -402,7 +402,7 @@ export function App() {
           providerId: pid,
           name: e.label || prov?.label || pid,
           env: prov?.envKeys?.[0] ?? '—',
-          preview: e.preview ?? '••••',
+          preview: e.preview || (prov?.probeKind === 'gcp' ? 'application default credentials' : '••••'),
           updatedAt: e.updatedAt,
         }
       })
@@ -2123,7 +2123,10 @@ function AddKeyModal({
     .sort((a, b) => Number(!!b.featured) - Number(!!a.featured) || a.label.localeCompare(b.label))
 
   const submit = async () => {
-    if (!picked || !value.trim()) return
+    if (!picked) return
+    // A Vertex key can be saved without a token: the probe then reads the
+    // Google application default credentials on this machine.
+    if (!isVertex && !value.trim()) return
     if (isVertex && (!project.trim() || !region.trim())) return
     setSaving(true)
     setError(null)
@@ -2202,19 +2205,24 @@ function AddKeyModal({
                   />
                 </>
               )}
-              <label className="hoist-field-label" htmlFor="key-value">{isVertex ? 'Access token' : 'API key'}</label>
+              <label className="hoist-field-label" htmlFor="key-value">{isVertex ? 'Access token (optional)' : 'API key'}</label>
               <input
                 id="key-value"
                 className="input input-lg"
                 type="password"
                 autoFocus={!isVertex}
-                placeholder="Paste secret…"
+                placeholder={isVertex ? 'Paste a token, or leave blank to use application default credentials' : 'Paste secret…'}
                 value={value}
                 onChange={(e) => setValue(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void submit()
                 }}
               />
+              {isVertex && (
+                <p className="muted" style={{ marginBottom: 0 }}>
+                  Leave the token blank to validate with the Google application default credentials on this machine.
+                </p>
+              )}
               {error && <p className="hoist-form-error">{error}</p>}
               <div className="hoist-addkey-actions">
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => setStep('pick')} disabled={saving}>
@@ -2223,7 +2231,7 @@ function AddKeyModal({
                 <button
                   type="button"
                   className="btn btn-primary btn-sm btn-pill"
-                  disabled={saving || !value.trim() || (isVertex && (!project.trim() || !region.trim()))}
+                  disabled={saving || (!isVertex && !value.trim()) || (isVertex && (!project.trim() || !region.trim()))}
                   onClick={() => void submit()}
                 >
                   {saving ? 'Saving…' : 'Save key'}

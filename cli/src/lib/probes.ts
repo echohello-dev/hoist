@@ -200,7 +200,7 @@ export async function probeBedrock(opts: BedrockProbeOptions = {}): Promise<Prob
       valid: false,
       status: 'invalid',
       detail:
-        'AWS error: NoCredentialProviders: no static AWS credentials found in the environment or selected shared credentials profile. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or configure ~/.aws/credentials (AWS_SHARED_CREDENTIALS_FILE) and AWS_PROFILE. SSO sessions and role profiles are not supported.',
+        'AWS error: NoCredentialProviders: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or select a shared credentials or IAM Identity Center profile with AWS_PROFILE.',
       checkedAt,
     }
   }

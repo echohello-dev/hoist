@@ -1,3 +1,4 @@
+import { fromSSO } from '@aws-sdk/credential-provider-sso'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -32,7 +33,6 @@ async function readProfile(path: string, section: string): Promise<Map<string, s
   }
 }
 
-/** Static credentials only. Does not run credential_process or contact metadata/SSO. */
 export async function resolveAwsCredentials(explicit?: AwsCredentials): Promise<AwsCredentials | null> {
   if (explicit) return explicit
   const accessKeyId = process.env.AWS_ACCESS_KEY_ID
@@ -40,15 +40,35 @@ export async function resolveAwsCredentials(explicit?: AwsCredentials): Promise<
   if (accessKeyId && secretAccessKey) {
     return { accessKeyId, secretAccessKey, sessionToken: process.env.AWS_SESSION_TOKEN }
   }
-  const path = process.env.AWS_SHARED_CREDENTIALS_FILE || join(homedir(), '.aws', 'credentials')
-  const settings = await readProfile(path, process.env.AWS_PROFILE || 'default')
+  const profile = process.env.AWS_PROFILE || 'default'
+  const filepath = process.env.AWS_SHARED_CREDENTIALS_FILE || join(homedir(), '.aws', 'credentials')
+  const settings = await readProfile(filepath, profile)
   const fileAccessKeyId = settings.get('aws_access_key_id')
   const fileSecretAccessKey = settings.get('aws_secret_access_key')
-  if (!fileAccessKeyId || !fileSecretAccessKey) return null
-  return {
-    accessKeyId: fileAccessKeyId,
-    secretAccessKey: fileSecretAccessKey,
-    sessionToken: settings.get('aws_session_token') || undefined,
+  if (fileAccessKeyId && fileSecretAccessKey) {
+    return {
+      accessKeyId: fileAccessKeyId,
+      secretAccessKey: fileSecretAccessKey,
+      sessionToken: settings.get('aws_session_token') || undefined,
+    }
+  }
+
+  const configFilepath = process.env.AWS_CONFIG_FILE || join(homedir(), '.aws', 'config')
+  const config = await readProfile(configFilepath, profile === 'default' ? 'default' : `profile ${profile}`)
+  if (!config.has('sso_session') && !config.has('sso_start_url')) return null
+
+  try {
+    return await fromSSO({
+      profile,
+      filepath,
+      configFilepath,
+      clientConfig: {
+        maxAttempts: 1,
+        requestHandler: { connectionTimeout: 5000, requestTimeout: 5000, throwOnRequestTimeout: true },
+      },
+    })()
+  } catch {
+    throw new Error('Could not resolve AWS IAM Identity Center credentials. Check the selected AWS profile and run `aws sso login` for that profile.')
   }
 }
 

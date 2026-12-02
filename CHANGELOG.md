@@ -1,5 +1,25 @@
 # Changelog
 
+## [2026.12.0](https://github.com/echohello-dev/hoist/compare/v2026.8.0...v2026.12.0) (2026-12-02)
+
+
+### Features
+
+* **app:** validate Bedrock with AWS SSO profiles ([#70](https://github.com/echohello-dev/hoist/issues/70)) ([4da3ff4](https://github.com/echohello-dev/hoist/commit/4da3ff4490b8a8a9a7f4d648e9ec9efc1cd5d20c))
+* **cli:** Bedrock, Vertex and Azure probe parity ([#52](https://github.com/echohello-dev/hoist/issues/52)) ([3a461a7](https://github.com/echohello-dev/hoist/commit/3a461a7d4f3bb2d6b59ccaf71f8d2ac91c8d055d))
+* **cli:** load Vertex application default credentials ([#61](https://github.com/echohello-dev/hoist/issues/61)) ([90ec677](https://github.com/echohello-dev/hoist/commit/90ec6779ae68b921b91b47df84f5af4d6255dad7))
+* **cli:** read OpenCode discovery cache before probing ([#54](https://github.com/echohello-dev/hoist/issues/54)) ([93c2a42](https://github.com/echohello-dev/hoist/commit/93c2a420c5c1e63f687e64f1cf0681b14b7dfaf2))
+* **cli:** resolve Bedrock credentials from AWS profiles ([#58](https://github.com/echohello-dev/hoist/issues/58)) ([cb7f519](https://github.com/echohello-dev/hoist/commit/cb7f519af76ad02270dfd507e0806322cf7fcd58))
+* **cli:** resolve Bedrock credentials from AWS SSO ([#68](https://github.com/echohello-dev/hoist/issues/68)) ([0d91dde](https://github.com/echohello-dev/hoist/commit/0d91dde07f9e81cd02bb626002d3e27fbdb316ff))
+* **cli:** show local OAuth session expiry ([#66](https://github.com/echohello-dev/hoist/issues/66)) ([102a21a](https://github.com/echohello-dev/hoist/commit/102a21aec35df406fdd8e38ed800907596b93582))
+* **installer:** read OpenCode discovery cache before probing ([#53](https://github.com/echohello-dev/hoist/issues/53)) ([141783e](https://github.com/echohello-dev/hoist/commit/141783e27fd8208837b474aefc5e6b645e2cd18f))
+* **keys:** store Vertex project and region in the vault ([#50](https://github.com/echohello-dev/hoist/issues/50)) ([479c07f](https://github.com/echohello-dev/hoist/commit/479c07fa5306a7783fe89cd7daaa216f7f9c3144))
+* **probes:** add Bedrock, Vertex and Azure probe kinds ([#48](https://github.com/echohello-dev/hoist/issues/48)) ([191c830](https://github.com/echohello-dev/hoist/commit/191c8302b4ae64472c42c85575d7facc9210a5e4))
+* **probes:** load Google application default credentials for Vertex ([#62](https://github.com/echohello-dev/hoist/issues/62)) ([b9b4405](https://github.com/echohello-dev/hoist/commit/b9b44057abd6582d67a909812616c18b5036d1ed))
+* **probes:** read AWS credentials from the shared credentials file ([#59](https://github.com/echohello-dev/hoist/issues/59)) ([6821a2a](https://github.com/echohello-dev/hoist/commit/6821a2a92cdea16539173d3479343b4b8f7dc8de))
+* show OAuth session expiry for Claude Code and Codex ([#65](https://github.com/echohello-dev/hoist/issues/65)) ([197e156](https://github.com/echohello-dev/hoist/commit/197e156b415a22ec37ddf2f8adc67fc37df3874b))
+* **wiring:** write Codex OPENAI_API_KEY into auth.json ([#45](https://github.com/echohello-dev/hoist/issues/45)) ([b01234d](https://github.com/echohello-dev/hoist/commit/b01234d2ba798df0bf0fd402a0b8c27f33ad6fe6))
+
 ## 2026.8.0 (2026-08-24)
 
 

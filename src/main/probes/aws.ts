@@ -1,3 +1,4 @@
+import { fromSSO } from '@aws-sdk/credential-provider-sso'
 import { createHash, createHmac } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -27,12 +28,12 @@ export interface BedrockProbeOptions {
 }
 
 /** Where the probe found the credentials it signed with. */
-export type AwsCredentialSource = 'explicit' | 'env' | 'shared-credentials-file'
+export type AwsCredentialSource = 'explicit' | 'env' | 'shared-credentials-file' | 'sso'
 
 export interface ResolvedAwsCredentials {
   credentials: AwsCredentials
   source: AwsCredentialSource
-  /** Profile the credentials came from, for shared-credentials-file lookups. */
+  /** Profile the credentials came from, for shared-file and SSO lookups. */
   profile?: string
 }
 
@@ -102,21 +103,16 @@ function credentialsFromEnv(): AwsCredentials | null {
   }
 }
 
-/**
- * Resolve Bedrock credentials the way the AWS toolchain does for static keys:
- * the environment chain first, then the shared credentials file for the
- * selected profile. SSO session credentials and assume-role profiles are out
- * of scope and fall through to no credentials.
- */
-export function resolveAwsCredentials(home: string = homedir()): ResolvedAwsCredentials | null {
+/** Resolve environment, shared-file and direct IAM Identity Center credentials in that order. */
+export async function resolveAwsCredentials(home: string = homedir()): Promise<ResolvedAwsCredentials | null> {
   const fromEnv = credentialsFromEnv()
   if (fromEnv) return { credentials: fromEnv, source: 'env' }
 
   const profile = awsProfile()
-  const sections = readAwsIni(awsSharedCredentialsPath(home))
-  if (!sections) return null
+  const filepath = awsSharedCredentialsPath(home)
+  const sections = readAwsIni(filepath)
   for (const name of profileSectionNames(profile)) {
-    const section = sections[name]
+    const section = sections?.[name]
     if (!section) continue
     const accessKeyId = section.aws_access_key_id
     const secretAccessKey = section.aws_secret_access_key
@@ -131,7 +127,27 @@ export function resolveAwsCredentials(home: string = homedir()): ResolvedAwsCred
       profile,
     }
   }
-  return null
+
+  const configFilepath = awsConfigPath(home)
+  const configSection = profile === DEFAULT_PROFILE ? DEFAULT_PROFILE : `profile ${profile}`
+  const config = readAwsIni(configFilepath)?.[configSection]
+  if (!config || !('sso_session' in config || 'sso_start_url' in config)) return null
+
+  try {
+    const credentials = await fromSSO({
+      profile,
+      filepath,
+      configFilepath,
+      ignoreCache: true,
+      clientConfig: {
+        maxAttempts: 1,
+        requestHandler: { connectionTimeout: TIMEOUT_MS, requestTimeout: TIMEOUT_MS, throwOnRequestTimeout: true },
+      },
+    })()
+    return { credentials, source: 'sso', profile }
+  } catch {
+    throw new Error('AWS error: Could not resolve AWS IAM Identity Center credentials. Check the selected AWS profile and run `aws sso login` for that profile.')
+  }
 }
 
 /**
@@ -157,6 +173,7 @@ export function resolveAwsRegion(home: string = homedir()): string {
 function describeSource(resolved: ResolvedAwsCredentials): string {
   if (resolved.source === 'env') return 'AWS environment variables'
   if (resolved.source === 'explicit') return 'supplied credentials'
+  if (resolved.source === 'sso') return `AWS IAM Identity Center, profile "${resolved.profile}"`
   return `shared credentials file, profile "${resolved.profile}"`
 }
 
@@ -220,16 +237,22 @@ export function parseAwsError(body: string): { code?: string; message?: string }
 
 export async function probeBedrock(opts: BedrockProbeOptions = {}): Promise<ProbeResult> {
   const checkedAt = new Date().toISOString()
-  const resolved: ResolvedAwsCredentials | null = opts.credentials
-    ? { credentials: opts.credentials, source: 'explicit' }
-    : resolveAwsCredentials()
+  let resolved: ResolvedAwsCredentials | null
+  try {
+    resolved = opts.credentials
+      ? { credentials: opts.credentials, source: 'explicit' }
+      : await resolveAwsCredentials()
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'AWS error: Could not resolve credentials.'
+    return { valid: false, status: 'invalid', detail, checkedAt }
+  }
 
   if (!resolved) {
     return {
       valid: false,
       status: 'invalid',
       detail:
-        'AWS error: NoCredentialProviders: no AWS credentials found. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or configure the standard AWS credential chain.',
+        'AWS error: NoCredentialProviders: no AWS credentials found. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or select a shared credentials or IAM Identity Center profile with AWS_PROFILE.',
       checkedAt,
     }
   }

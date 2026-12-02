@@ -2200,16 +2200,33 @@ function AddKeyModal({
   const [region, setRegion] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [bedrockProbe, setBedrockProbe] = useState<ProbeResult | null>(null)
   const isVertex = picked?.id === 'vertex'
+  const isBedrock = picked?.id === 'bedrock'
 
   const list = providers
-    .filter((p) => (p.envKeys && p.envKeys.length > 0) || p.id === 'vertex')
+    .filter((p) => (p.envKeys && p.envKeys.length > 0) || p.id === 'vertex' || p.id === 'bedrock')
     .filter((p) => {
       if (!query) return true
       const q = query.toLowerCase()
       return p.label.toLowerCase().includes(q) || p.id.includes(q)
     })
     .sort((a, b) => Number(!!b.featured) - Number(!!a.featured) || a.label.localeCompare(b.label))
+
+  const probeBedrockProfile = async () => {
+    setSaving(true)
+    setError(null)
+    setBedrockProbe(null)
+    try {
+      const { ok, result, error } = await window.hoist.probe.run({ providerId: 'bedrock' })
+      if (!ok || !result) throw new Error(error ?? 'Bedrock probe failed')
+      setBedrockProbe(result)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSaving(false)
+    }
+  }
 
   const submit = async () => {
     if (!picked) return
@@ -2231,7 +2248,7 @@ function AddKeyModal({
     <div className="hoist-modal-backdrop" onClick={onClose}>
       <div className="hoist-modal hoist-modal-lg" onClick={(e) => e.stopPropagation()}>
         <div className="hoist-modal-header">
-          <h3>{step === 'pick' ? 'What would you like to add?' : `Add ${picked?.label} key`}</h3>
+          <h3>{step === 'pick' ? 'What would you like to add?' : isBedrock ? 'Probe AWS Bedrock' : `Add ${picked?.label} key`}</h3>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}><X size={14} /></button>
         </div>
         <div className="hoist-modal-body">
@@ -2261,12 +2278,37 @@ function AddKeyModal({
                         {p.label}
                         {existingIds.has(p.id) && <span className="badge" style={{ marginLeft: 6 }}>stored</span>}
                       </div>
-                      <div className="hoist-catalogue-tile-sub muted mono">{p.envKeys[0] ?? 'PROJECT + REGION'}</div>
+                      <div className="hoist-catalogue-tile-sub muted mono">{p.envKeys[0] ?? (p.id === 'bedrock' ? 'AWS PROFILE' : 'PROJECT + REGION')}</div>
                     </div>
                   </button>
                 ))}
               </div>
             </>
+          ) : isBedrock ? (
+            <div className="hoist-addkey-form">
+              <p className="muted" style={{ marginTop: 0 }}>
+                Validate your local AWS credentials. Hoist uses <code>AWS_PROFILE</code> to select a profile, or the default profile if it is unset.
+              </p>
+              {bedrockProbe && (
+                <div role="status">
+                  <span className={`badge ${probeBadge(bedrockProbe).cls}`}>{probeBadge(bedrockProbe).label}</span>
+                  <p>{bedrockProbe.detail}</p>
+                </div>
+              )}
+              {error && <p className="hoist-form-error" role="alert">{error}</p>}
+              <div className="hoist-addkey-actions">
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => {
+                  setBedrockProbe(null)
+                  setError(null)
+                  setStep('pick')
+                }} disabled={saving}>
+                  Back
+                </button>
+                <button type="button" className="btn btn-primary btn-sm btn-pill" onClick={() => void probeBedrockProfile()} disabled={saving}>
+                  {saving ? 'Probing…' : 'Probe profile'}
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="hoist-addkey-form">
               <p className="muted" style={{ marginTop: 0 }}>

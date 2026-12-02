@@ -1,5 +1,17 @@
 # Changelog
 
+## [2026.12.0](https://github.com/echohello-dev/hoist/compare/cli-v2026.8.0...cli-v2026.12.0) (2026-12-02)
+
+
+### Features
+
+* **cli:** Bedrock, Vertex and Azure probe parity ([#52](https://github.com/echohello-dev/hoist/issues/52)) ([3a461a7](https://github.com/echohello-dev/hoist/commit/3a461a7d4f3bb2d6b59ccaf71f8d2ac91c8d055d))
+* **cli:** load Vertex application default credentials ([#61](https://github.com/echohello-dev/hoist/issues/61)) ([90ec677](https://github.com/echohello-dev/hoist/commit/90ec6779ae68b921b91b47df84f5af4d6255dad7))
+* **cli:** read OpenCode discovery cache before probing ([#54](https://github.com/echohello-dev/hoist/issues/54)) ([93c2a42](https://github.com/echohello-dev/hoist/commit/93c2a420c5c1e63f687e64f1cf0681b14b7dfaf2))
+* **cli:** resolve Bedrock credentials from AWS profiles ([#58](https://github.com/echohello-dev/hoist/issues/58)) ([cb7f519](https://github.com/echohello-dev/hoist/commit/cb7f519af76ad02270dfd507e0806322cf7fcd58))
+* **cli:** resolve Bedrock credentials from AWS SSO ([#68](https://github.com/echohello-dev/hoist/issues/68)) ([0d91dde](https://github.com/echohello-dev/hoist/commit/0d91dde07f9e81cd02bb626002d3e27fbdb316ff))
+* **cli:** show local OAuth session expiry ([#66](https://github.com/echohello-dev/hoist/issues/66)) ([102a21a](https://github.com/echohello-dev/hoist/commit/102a21aec35df406fdd8e38ed800907596b93582))
+
 ## 2026.8.0 (2026-08-24)
 
 

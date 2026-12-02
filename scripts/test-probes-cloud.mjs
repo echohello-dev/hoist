@@ -5,8 +5,8 @@
  */
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'
-import { verify, generateKeyPairSync } from 'node:crypto'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, verify, generateKeyPairSync } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -67,6 +67,10 @@ const AWS_ENV_KEYS = [
   'AWS_PROFILE',
   'AWS_SHARED_CREDENTIALS_FILE',
   'AWS_CONFIG_FILE',
+  'AWS_ENDPOINT_URL',
+  'AWS_ENDPOINT_URL_SSO',
+  'AWS_ENDPOINT_URL_SSO_OIDC',
+  'AWS_IGNORE_CONFIGURED_ENDPOINT_URLS',
 ]
 for (const key of AWS_ENV_KEYS) {
   delete process.env[key]
@@ -199,7 +203,7 @@ process.env.GOOGLE_APPLICATION_CREDENTIALS = missingGoogleFile
 {
   process.env.AWS_ACCESS_KEY_ID = 'AKIDENV'
   process.env.AWS_SECRET_ACCESS_KEY = 'env-secret'
-  const resolved = resolveAwsCredentials()
+  const resolved = await resolveAwsCredentials()
   assert(resolved?.credentials.accessKeyId === 'AKIDENV', 'aws env chain wins over the shared credentials file')
   assert(resolved?.source === 'env', 'aws resolution reports the env source')
   delete process.env.AWS_ACCESS_KEY_ID
@@ -219,7 +223,119 @@ process.env.GOOGLE_APPLICATION_CREDENTIALS = missingGoogleFile
   assert(resolveAwsRegion() === 'us-east-1', 'aws region falls back to us-east-1 with no config file')
   process.env.AWS_CONFIG_FILE = awsConfigFile
   process.env.AWS_SHARED_CREDENTIALS_FILE = missingAwsFile
-  assert(resolveAwsCredentials() === null, 'aws resolution returns null with no credentials anywhere')
+  assert(await resolveAwsCredentials() === null, 'aws resolution returns null with no credentials anywhere')
+  process.env.AWS_SHARED_CREDENTIALS_FILE = awsCredentialsFile
+}
+
+// AWS: exercise the SDK's real SSO profile and token loading against the local server.
+{
+  const startUrl = 'https://fixture.awsapps.com/start'
+  const ssoSettings = `sso_start_url = ${startUrl}\nsso_region = us-east-1`
+  const profileSettings = 'region = ap-southeast-2\nsso_account_id = 123456789012\nsso_role_name = BedrockReadOnly'
+  const ssoConfigFile = join(awsFixtureDir, 'sso-config')
+  writeFileSync(ssoConfigFile, `[default]
+${profileSettings}
+${ssoSettings}
+
+[profile fixture]
+${profileSettings}
+sso_session = fixture-session
+
+[sso-session fixture-session]
+${ssoSettings}
+
+[profile signed-out]
+${profileSettings}
+sso_session = missing-session
+
+[sso-session missing-session]
+${ssoSettings}
+`)
+  const cacheDir = join(awsFixtureDir, '.aws', 'sso', 'cache')
+  mkdirSync(cacheDir, { recursive: true })
+  const accessToken = 'fixture-sso-access-token'
+  for (const cacheId of [startUrl, 'fixture-session']) {
+    const cacheKey = createHash('sha1').update(cacheId).digest('hex')
+    writeFileSync(join(cacheDir, `${cacheKey}.json`), JSON.stringify({
+      accessToken,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    }))
+  }
+
+  process.env.HOME = awsFixtureDir
+  process.env.USERPROFILE = awsFixtureDir
+  process.env.AWS_CONFIG_FILE = ssoConfigFile
+  process.env.AWS_ENDPOINT_URL = endpoint
+  let rejectSso = false
+  handler = (req, res) => {
+    res.setHeader('content-type', 'application/json')
+    if (new URL(req.url, endpoint).pathname === '/federation/credentials') {
+      if (rejectSso) {
+        res.writeHead(401)
+        res.end(JSON.stringify({ message: `Rejected ${accessToken}` }))
+        return
+      }
+      res.end(JSON.stringify({ roleCredentials: {
+        accessKeyId: 'SSOFIXTURE',
+        secretAccessKey: 'fixture-secret-key',
+        sessionToken: 'fixture-bedrock-session',
+        expiration: Date.now() + 3_600_000,
+      } }))
+      return
+    }
+    res.end('{"modelSummaries":[]}')
+  }
+
+  process.env.AWS_PROFILE = 'default'
+  const beforeStatic = requests.length
+  const fromFile = await probeBedrock({ endpoint })
+  assert(fromFile.status === 'ok' && requests.length === beforeStatic + 1 &&
+    lastRequest().headers.authorization?.includes('Credential=AKIDDEFAULT/'), 'aws shared-file credentials bypass a configured SSO profile')
+
+  process.env.AWS_SHARED_CREDENTIALS_FILE = missingAwsFile
+  for (const [profile, label] of [['fixture', 'named SSO session'], ['default', 'legacy SSO profile']]) {
+    process.env.AWS_PROFILE = profile
+    const before = requests.length
+    const result = await probeBedrock({ endpoint })
+    const [sso, bedrock] = requests.slice(before)
+    assert(result.valid && result.status === 'ok' && result.detail.includes(`AWS IAM Identity Center, profile "${profile}"`), `aws validates Bedrock with a ${label}`)
+    const ssoUrl = new URL(sso?.url ?? '/', endpoint)
+    assert(requests.length === before + 2 && ssoUrl.pathname === '/federation/credentials' &&
+      ssoUrl.searchParams.get('account_id') === '123456789012' && ssoUrl.searchParams.get('role_name') === 'BedrockReadOnly' &&
+      sso.headers['x-amz-sso_bearer_token'] === accessToken, `aws exchanges the cached token from a ${label}`)
+    assert(bedrock?.url === '/foundation-models' && /Credential=SSOFIXTURE\/\d{8}\/ap-southeast-2\/bedrock\/aws4_request/.test(bedrock.headers.authorization ?? '') &&
+      bedrock.headers['x-amz-security-token'] === 'fixture-bedrock-session' && !bedrock.headers['x-amz-sso_bearer_token'], `aws signs Bedrock with temporary credentials from a ${label}`)
+  }
+
+  const signInHint = 'run `aws sso login` for that profile'
+  process.env.AWS_PROFILE = 'signed-out'
+  const beforeMissing = requests.length
+  const missing = await runProbe({ providerId: 'bedrock', apiKey: '' })
+  assert(!missing.valid && missing.status === 'invalid' && missing.detail.includes(signInHint) &&
+    requests.length === beforeMissing, 'aws missing SSO session prompts for sign-in without HTTP')
+
+  process.env.AWS_PROFILE = 'fixture'
+  rejectSso = true
+  const beforeRejected = requests.length
+  const rejected = await probeBedrock({ endpoint })
+  assert(!rejected.valid && rejected.status === 'invalid' && rejected.detail.includes(signInHint) &&
+    !rejected.detail.includes(accessToken) && requests.length === beforeRejected + 1 &&
+    new URL(lastRequest().url, endpoint).pathname === '/federation/credentials', 'aws rejected SSO exchange hides the response and skips Bedrock')
+
+  rejectSso = false
+  writeFileSync(ssoConfigFile, readFileSync(ssoConfigFile, 'utf8').replaceAll('BedrockReadOnly', 'BedrockUpdatedRole'))
+  const beforeRetry = requests.length
+  const retry = await probeBedrock({ endpoint })
+  assert(retry.status === 'ok' && requests.length === beforeRetry + 2 &&
+    new URL(requests[beforeRetry].url, endpoint).searchParams.get('role_name') === 'BedrockUpdatedRole', 'aws retries with edits to the SSO profile')
+
+  for (const key of ['HOME', 'USERPROFILE']) {
+    if (savedEnv[key] === undefined) delete process.env[key]
+    else process.env[key] = savedEnv[key]
+  }
+  delete process.env.AWS_ENDPOINT_URL
+  delete process.env.AWS_PROFILE
+  process.env.AWS_CONFIG_FILE = awsConfigFile
   process.env.AWS_SHARED_CREDENTIALS_FILE = awsCredentialsFile
 }
 

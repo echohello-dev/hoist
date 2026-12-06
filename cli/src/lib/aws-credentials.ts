@@ -1,3 +1,4 @@
+import { fromIni } from '@aws-sdk/credential-provider-ini'
 import { fromSSO } from '@aws-sdk/credential-provider-sso'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -55,18 +56,27 @@ export async function resolveAwsCredentials(explicit?: AwsCredentials): Promise<
 
   const configFilepath = process.env.AWS_CONFIG_FILE || join(homedir(), '.aws', 'config')
   const config = await readProfile(configFilepath, profile === 'default' ? 'default' : `profile ${profile}`)
-  if (!config.has('sso_session') && !config.has('sso_start_url')) return null
+  const providerOptions = {
+    profile,
+    filepath,
+    configFilepath,
+    clientConfig: {
+      maxAttempts: 1,
+      requestHandler: { connectionTimeout: 5000, requestTimeout: 5000, throwOnRequestTimeout: true },
+    },
+  }
+  const roleProfile = settings.size ? settings : config
+  if (roleProfile.get('role_arn') && roleProfile.get('source_profile')) {
+    try {
+      return await fromIni(providerOptions)()
+    } catch {
+      throw new Error('Could not assume the AWS role. Check the selected AWS profile, source credentials and sts:AssumeRole permission.')
+    }
+  }
 
+  if (!config.has('sso_session') && !config.has('sso_start_url')) return null
   try {
-    return await fromSSO({
-      profile,
-      filepath,
-      configFilepath,
-      clientConfig: {
-        maxAttempts: 1,
-        requestHandler: { connectionTimeout: 5000, requestTimeout: 5000, throwOnRequestTimeout: true },
-      },
-    })()
+    return await fromSSO(providerOptions)()
   } catch {
     throw new Error('Could not resolve AWS IAM Identity Center credentials. Check the selected AWS profile and run `aws sso login` for that profile.')
   }

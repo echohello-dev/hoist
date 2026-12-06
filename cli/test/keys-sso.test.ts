@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,19 +12,39 @@ const roleName = 'BedrockReadOnly'
 const accessToken = 'fixture-sso-access-token'
 const sessionName = 'fixture-sso-session'
 const signInHint = 'run `aws sso login` for that profile'
-const requests: { url: string; headers: Headers }[] = []
+const roleArn = `arn:aws:iam::${accountId}:role/BedrockProbe`
+const rejectedRoleDetail = 'fixture-source-secret'
+const requests: { url: string; headers: Headers; body?: URLSearchParams }[] = []
 let server: ReturnType<typeof Bun.serve>
 let fixtureDir = ''
 let env: NodeJS.ProcessEnv
 let rejectSession = false
+let rejectRole = false
 
 beforeAll(() => {
   server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
-    fetch(request) {
-      requests.push({ url: request.url, headers: new Headers(request.headers) })
+    async fetch(request) {
+      const body = request.method === 'POST' ? new URLSearchParams(await request.text()) : undefined
+      requests.push({ url: request.url, headers: new Headers(request.headers), body })
       const { pathname } = new URL(request.url)
+      if (pathname === '/' && body?.get('Action') === 'AssumeRole') {
+        if (rejectRole) {
+          return new Response(`<ErrorResponse><Error><Code>AccessDenied</Code><Message>${rejectedRoleDetail}</Message></Error></ErrorResponse>`, {
+            status: 403,
+            headers: { 'content-type': 'text/xml' },
+          })
+        }
+        return new Response(`<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+          <AssumeRoleResult><Credentials>
+            <AccessKeyId>ROLEFIXTURE</AccessKeyId>
+            <SecretAccessKey>fixture-role-secret</SecretAccessKey>
+            <SessionToken>fixture-role-session</SessionToken>
+            <Expiration>${new Date(Date.now() + 3600000).toISOString()}</Expiration>
+          </Credentials></AssumeRoleResult>
+        </AssumeRoleResponse>`, { headers: { 'content-type': 'text/xml' } })
+      }
       if (pathname === '/federation/credentials') {
         if (rejectSession) {
           return Response.json({ message: `Rejected ${accessToken}` }, { status: 401 })
@@ -47,6 +67,7 @@ beforeAll(() => {
 beforeEach(async () => {
   requests.length = 0
   rejectSession = false
+  rejectRole = false
   fixtureDir = await mkdtemp(join(tmpdir(), 'hoist-cli-sso-'))
   await writeFile(join(fixtureDir, 'security'), '#!/bin/sh\nexit 44\n', { mode: 0o700 })
   env = {
@@ -102,6 +123,46 @@ async function runFixtureProbe(): Promise<ProbeResult> {
   return JSON.parse(stdout)
 }
 
+async function configureRoleProfile(sourceProfile: string) {
+  env.AWS_PROFILE = 'bedrock-role'
+  await appendFile(env.AWS_CONFIG_FILE!, `\n[profile bedrock-role]
+region = ap-southeast-2
+role_arn = ${roleArn}
+source_profile = ${sourceProfile}
+role_session_name = hoist-fixture
+`)
+}
+
+test('Bedrock signs with an assumed role from a static source profile', async () => {
+  await configureRoleProfile('source')
+  await writeFile(env.AWS_SHARED_CREDENTIALS_FILE!, '[source]\naws_access_key_id=SOURCEFIXTURE\naws_secret_access_key=fixture-source-secret\n')
+  expect((await runFixtureProbe()).status).toBe('ok')
+  expect(requests).toHaveLength(2)
+  const [sts, bedrock] = requests
+  expect(sts.body?.get('RoleArn')).toBe(roleArn)
+  expect(sts.body?.get('RoleSessionName')).toBe('hoist-fixture')
+  expect(sts.headers.get('authorization')).toMatch(/Credential=SOURCEFIXTURE\/\d{8}\/[^/]+\/sts\/aws4_request/)
+  expect(new URL(bedrock.url).pathname).toBe('/foundation-models')
+  expect(bedrock.headers.get('authorization')).toMatch(/Credential=ROLEFIXTURE\/\d{8}\/ap-southeast-2\/bedrock\/aws4_request/)
+  expect(bedrock.headers.get('x-amz-security-token')).toBe('fixture-role-session')
+})
+
+test('Bedrock signs with an assumed role from an IAM Identity Center source profile', async () => {
+  await configureProfile()
+  await configureRoleProfile('fixture')
+  expect((await runFixtureProbe()).status).toBe('ok')
+  expect(requests).toHaveLength(3)
+  const [sso, sts, bedrock] = requests
+  expect(new URL(sso.url).pathname).toBe('/federation/credentials')
+  expect(sso.headers.get('x-amz-sso_bearer_token')).toBe(accessToken)
+  expect(sts.body?.get('RoleArn')).toBe(roleArn)
+  expect(sts.headers.get('authorization')).toContain('Credential=SSOFIXTURE/')
+  expect(sts.headers.get('x-amz-security-token')).toBe('fixture-bedrock-session')
+  expect(new URL(bedrock.url).pathname).toBe('/foundation-models')
+  expect(bedrock.headers.get('authorization')).toContain('Credential=ROLEFIXTURE/')
+  expect(bedrock.headers.get('x-amz-security-token')).toBe('fixture-role-session')
+})
+
 test.each([
   ['named SSO session', false],
   ['legacy SSO profile', true],
@@ -153,4 +214,16 @@ test('a rejected SSO exchange avoids Bedrock and hides the AWS response body', a
   expect(stdout).not.toContain(accessToken)
   expect(requests).toHaveLength(1)
   expect(new URL(requests[0].url).pathname).toBe('/federation/credentials')
+})
+
+test('a rejected AssumeRole request avoids Bedrock and hides the AWS response body', async () => {
+  await configureRoleProfile('source')
+  await writeFile(env.AWS_SHARED_CREDENTIALS_FILE!, '[source]\naws_access_key_id=SOURCEFIXTURE\naws_secret_access_key=fixture-source-secret\n')
+  rejectRole = true
+  const stdout = await runKeysProbe()
+  expect(stdout).toContain('Could not assume the AWS role')
+  expect(stdout).toContain('sts:AssumeRole permission')
+  expect(stdout).not.toContain(rejectedRoleDetail)
+  expect(requests).toHaveLength(1)
+  expect(requests[0].body?.get('RoleArn')).toBe(roleArn)
 })

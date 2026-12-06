@@ -1,3 +1,4 @@
+import { fromIni } from '@aws-sdk/credential-provider-ini'
 import { fromSSO } from '@aws-sdk/credential-provider-sso'
 import { createHash, createHmac } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -28,12 +29,12 @@ export interface BedrockProbeOptions {
 }
 
 /** Where the probe found the credentials it signed with. */
-export type AwsCredentialSource = 'explicit' | 'env' | 'shared-credentials-file' | 'sso'
+export type AwsCredentialSource = 'explicit' | 'env' | 'shared-credentials-file' | 'role' | 'sso'
 
 export interface ResolvedAwsCredentials {
   credentials: AwsCredentials
   source: AwsCredentialSource
-  /** Profile the credentials came from, for shared-file and SSO lookups. */
+  /** Profile the credentials came from, when selected by profile. */
   profile?: string
 }
 
@@ -103,7 +104,7 @@ function credentialsFromEnv(): AwsCredentials | null {
   }
 }
 
-/** Resolve environment, shared-file and direct IAM Identity Center credentials in that order. */
+/** Resolve environment, shared-file, role and direct IAM Identity Center credentials in that order. */
 export async function resolveAwsCredentials(home: string = homedir()): Promise<ResolvedAwsCredentials | null> {
   const fromEnv = credentialsFromEnv()
   if (fromEnv) return { credentials: fromEnv, source: 'env' }
@@ -131,19 +132,29 @@ export async function resolveAwsCredentials(home: string = homedir()): Promise<R
   const configFilepath = awsConfigPath(home)
   const configSection = profile === DEFAULT_PROFILE ? DEFAULT_PROFILE : `profile ${profile}`
   const config = readAwsIni(configFilepath)?.[configSection]
-  if (!config || !('sso_session' in config || 'sso_start_url' in config)) return null
+  const providerOptions = {
+    profile,
+    filepath,
+    configFilepath,
+    ignoreCache: true,
+    clientConfig: {
+      maxAttempts: 1,
+      requestHandler: { connectionTimeout: TIMEOUT_MS, requestTimeout: TIMEOUT_MS, throwOnRequestTimeout: true },
+    },
+  }
+  const roleProfile = sections?.[profile] ?? config
+  if (roleProfile?.role_arn && roleProfile.source_profile) {
+    try {
+      const credentials = await fromIni(providerOptions)()
+      return { credentials, source: 'role', profile }
+    } catch {
+      throw new Error('AWS error: Could not assume the AWS role. Check the selected AWS profile, source credentials and sts:AssumeRole permission.')
+    }
+  }
 
+  if (!config || !('sso_session' in config || 'sso_start_url' in config)) return null
   try {
-    const credentials = await fromSSO({
-      profile,
-      filepath,
-      configFilepath,
-      ignoreCache: true,
-      clientConfig: {
-        maxAttempts: 1,
-        requestHandler: { connectionTimeout: TIMEOUT_MS, requestTimeout: TIMEOUT_MS, throwOnRequestTimeout: true },
-      },
-    })()
+    const credentials = await fromSSO(providerOptions)()
     return { credentials, source: 'sso', profile }
   } catch {
     throw new Error('AWS error: Could not resolve AWS IAM Identity Center credentials. Check the selected AWS profile and run `aws sso login` for that profile.')
@@ -173,6 +184,7 @@ export function resolveAwsRegion(home: string = homedir()): string {
 function describeSource(resolved: ResolvedAwsCredentials): string {
   if (resolved.source === 'env') return 'AWS environment variables'
   if (resolved.source === 'explicit') return 'supplied credentials'
+  if (resolved.source === 'role') return `assumed AWS role, profile "${resolved.profile}"`
   if (resolved.source === 'sso') return `AWS IAM Identity Center, profile "${resolved.profile}"`
   return `shared credentials file, profile "${resolved.profile}"`
 }
@@ -252,7 +264,7 @@ export async function probeBedrock(opts: BedrockProbeOptions = {}): Promise<Prob
       valid: false,
       status: 'invalid',
       detail:
-        'AWS error: NoCredentialProviders: no AWS credentials found. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or select a shared credentials or IAM Identity Center profile with AWS_PROFILE.',
+        'AWS error: NoCredentialProviders: no AWS credentials found. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or select a shared credentials, role or IAM Identity Center profile with AWS_PROFILE.',
       checkedAt,
     }
   }

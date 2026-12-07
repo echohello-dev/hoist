@@ -28,6 +28,7 @@
     "package": "npm run build && electron-builder"
   },
   "dependencies": {
+    "@aws-sdk/credential-provider-ini": "^3.973.34",
     "@aws-sdk/credential-provider-sso": "^3.973.30",
     "lucide-react": "^1.28.0",
     "react": "^19.1.0",

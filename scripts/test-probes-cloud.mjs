@@ -70,6 +70,7 @@ const AWS_ENV_KEYS = [
   'AWS_ENDPOINT_URL',
   'AWS_ENDPOINT_URL_SSO',
   'AWS_ENDPOINT_URL_SSO_OIDC',
+  'AWS_ENDPOINT_URL_STS',
   'AWS_IGNORE_CONFIGURED_ENDPOINT_URLS',
 ]
 for (const key of AWS_ENV_KEYS) {
@@ -232,6 +233,8 @@ process.env.GOOGLE_APPLICATION_CREDENTIALS = missingGoogleFile
   const startUrl = 'https://fixture.awsapps.com/start'
   const ssoSettings = `sso_start_url = ${startUrl}\nsso_region = us-east-1`
   const profileSettings = 'region = ap-southeast-2\nsso_account_id = 123456789012\nsso_role_name = BedrockReadOnly'
+  const roleArn = 'arn:aws:iam::123456789012:role/BedrockProbe'
+  const roleSettings = `region = ap-southeast-2\nrole_arn = ${roleArn}\nrole_session_name = hoist-fixture`
   const ssoConfigFile = join(awsFixtureDir, 'sso-config')
   writeFileSync(ssoConfigFile, `[default]
 ${profileSettings}
@@ -250,6 +253,14 @@ sso_session = missing-session
 
 [sso-session missing-session]
 ${ssoSettings}
+
+[profile role-static]
+${roleSettings}
+source_profile = default
+
+[profile role-sso]
+${roleSettings}
+source_profile = fixture
 `)
   const cacheDir = join(awsFixtureDir, '.aws', 'sso', 'cache')
   mkdirSync(cacheDir, { recursive: true })
@@ -267,7 +278,26 @@ ${ssoSettings}
   process.env.AWS_CONFIG_FILE = ssoConfigFile
   process.env.AWS_ENDPOINT_URL = endpoint
   let rejectSso = false
+  let rejectRole = false
+  const rejectedRoleDetail = 'fixture-private-sts-detail'
   handler = (req, res) => {
+    if (req.method === 'POST' && req.url === '/') {
+      res.setHeader('content-type', 'text/xml')
+      if (rejectRole) {
+        res.writeHead(403)
+        res.end(`<ErrorResponse><Error><Code>AccessDenied</Code><Message>${rejectedRoleDetail}</Message></Error></ErrorResponse>`)
+        return
+      }
+      res.end(`<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+        <AssumeRoleResult><Credentials>
+          <AccessKeyId>ROLEFIXTURE</AccessKeyId>
+          <SecretAccessKey>fixture-role-secret</SecretAccessKey>
+          <SessionToken>fixture-role-session</SessionToken>
+          <Expiration>${new Date(Date.now() + 3_600_000).toISOString()}</Expiration>
+        </Credentials></AssumeRoleResult>
+      </AssumeRoleResponse>`)
+      return
+    }
     res.setHeader('content-type', 'application/json')
     if (new URL(req.url, endpoint).pathname === '/federation/credentials') {
       if (rejectSso) {
@@ -291,6 +321,36 @@ ${ssoSettings}
   const fromFile = await probeBedrock({ endpoint })
   assert(fromFile.status === 'ok' && requests.length === beforeStatic + 1 &&
     lastRequest().headers.authorization?.includes('Credential=AKIDDEFAULT/'), 'aws shared-file credentials bypass a configured SSO profile')
+
+  for (const [profile, sourceKey, label] of [
+    ['role-static', 'AKIDDEFAULT', 'a static source profile'],
+    ['role-sso', 'SSOFIXTURE', 'an IAM Identity Center source profile'],
+  ]) {
+    process.env.AWS_PROFILE = profile
+    const before = requests.length
+    const result = await probeBedrock({ endpoint })
+    const probeRequests = requests.slice(before)
+    if (profile === 'role-sso') {
+      const sso = probeRequests.shift()
+      assert(sso?.url.startsWith('/federation/credentials?') &&
+        sso.headers['x-amz-sso_bearer_token'] === accessToken, 'aws exchanges the cached SSO token before assuming the role')
+    }
+    const [sts, bedrock] = probeRequests
+    const form = new URLSearchParams(sts?.body)
+    assert(probeRequests.length === 2 && sts?.url === '/' && form.get('Action') === 'AssumeRole' &&
+      form.get('RoleArn') === roleArn && sts.headers.authorization?.includes(`Credential=${sourceKey}/`), `aws signs AssumeRole with credentials from ${label}`)
+    assert(result.valid && result.status === 'ok' && result.detail.includes(`assumed AWS role, profile "${profile}"`) &&
+      bedrock?.url === '/foundation-models' && /Credential=ROLEFIXTURE\/\d{8}\/ap-southeast-2\/bedrock\/aws4_request/.test(bedrock.headers.authorization ?? '') &&
+      bedrock.headers['x-amz-security-token'] === 'fixture-role-session', `aws validates Bedrock with assumed role credentials from ${label}`)
+  }
+
+  process.env.AWS_PROFILE = 'role-static'
+  rejectRole = true
+  const beforeDeniedRole = requests.length
+  const deniedRole = await probeBedrock({ endpoint })
+  assert(!deniedRole.valid && deniedRole.status === 'invalid' && deniedRole.detail.includes('sts:AssumeRole permission') &&
+    !deniedRole.detail.includes(rejectedRoleDetail) && requests.length === beforeDeniedRole + 1 && lastRequest().url === '/',
+  'aws rejected AssumeRole hides the response and skips Bedrock')
 
   process.env.AWS_SHARED_CREDENTIALS_FILE = missingAwsFile
   for (const [profile, label] of [['fixture', 'named SSO session'], ['default', 'legacy SSO profile']]) {
